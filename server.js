@@ -32,7 +32,7 @@ const server = http.createServer(async (req, res) => {
 
   let tmpDir = "";
   try {
-    const { language, code } = JSON.parse(body || "{}");
+    const { language, code, mode } = JSON.parse(body || "{}");
     if (!language || !code) {
       return sendJson(res, 400, { error: "language e code são obrigatórios." });
     }
@@ -49,9 +49,24 @@ const server = http.createServer(async (req, res) => {
     if (language === "java") {
       const match = code.match(/public\s+class\s+(\w+)/);
       const className = match?.[1] ?? "Main";
-      const cleanCode = code.replace(/^\s*package\s+[\w.]+;\s*/m, "");
+      const cleanCode = code.replace(/^(\s*)package\s+[\w.]+;/m, "$1// package");
       const file = path.join(tmpDir, `${className}.java`);
       fs.writeFileSync(file, cleanCode, "utf-8");
+
+      if (mode === "debug") {
+        await execFileAsync("javac", ["-g", file], { timeout: 8000 });
+        const { stdout, stderr } = await execFileAsync(
+          "java",
+          ["-cp", "/app", "__FormacaoDebugDriver", className, tmpDir],
+          { timeout: 10000, maxBuffer: 2 * 1024 * 1024 }
+        );
+        const markerIdx = stdout.indexOf("__DEBUG_JSON__");
+        if (markerIdx !== -1) {
+          const parsed = JSON.parse(stdout.slice(markerIdx + "__DEBUG_JSON__".length).trim());
+          return sendJson(res, 200, parsed);
+        }
+        return sendJson(res, 200, { steps: [], stdout, stderr, code: 1 });
+      }
 
       await execFileAsync("javac", [file], { timeout: 8000 });
       const { stdout, stderr } = await execFileAsync("java", ["-cp", tmpDir, className], {
