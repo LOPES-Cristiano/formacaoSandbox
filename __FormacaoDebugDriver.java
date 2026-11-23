@@ -30,8 +30,27 @@ public class __FormacaoDebugDriver {
 
     private static String shortType(String full) {
         if (full == null) return "";
-        int idx = full.lastIndexOf('.');
-        return idx >= 0 ? full.substring(idx + 1) : full;
+        int dot = full.lastIndexOf('.');
+        String s = dot >= 0 ? full.substring(dot + 1) : full;
+        int dollar = s.lastIndexOf('$');
+        if (dollar >= 0 && dollar + 1 < s.length()) {
+            String inner = s.substring(dollar + 1);
+            if (!inner.matches("\\d+")) return inner;
+        }
+        return s;
+    }
+
+    private static String friendlyMethod(String method) {
+        if (method != null && method.startsWith("lambda$")) {
+            int last = method.lastIndexOf('$');
+            String idx = last >= 0 ? method.substring(last + 1) : "0";
+            try {
+                return "lambda #" + (Integer.parseInt(idx) + 1);
+            } catch (NumberFormatException ignored) {
+                return "lambda";
+            }
+        }
+        return method;
     }
 
     private static String formatValue(Value val, int depth) {
@@ -66,6 +85,34 @@ public class __FormacaoDebugDriver {
                     Value fv = obj.getValue(f);
                     return fv == null ? "null" : fv.toString();
                 }
+            }
+            if (tname.equals("java.util.ImmutableCollections$ListN")) {
+                Field elField = rt.fieldByName("elements");
+                if (elField != null && obj.getValue(elField) instanceof ArrayReference arr) {
+                    int len = Math.min(arr.length(), 10);
+                    StringBuilder sb = new StringBuilder("[");
+                    for (int i = 0; i < len; i++) {
+                        if (i > 0) sb.append(", ");
+                        sb.append(formatValue(arr.getValue(i), depth));
+                    }
+                    if (arr.length() > len) sb.append(", ...");
+                    sb.append("]");
+                    return sb.toString();
+                }
+            }
+            if (tname.equals("java.util.ImmutableCollections$List12")) {
+                Field e0 = rt.fieldByName("e0");
+                Field e1 = rt.fieldByName("e1");
+                StringBuilder sb = new StringBuilder("[");
+                if (e0 != null) sb.append(formatValue(obj.getValue(e0), depth));
+                if (e1 != null) {
+                    Value v1 = obj.getValue(e1);
+                    if (v1 != null && !v1.toString().contains("EMPTY")) {
+                        sb.append(", ").append(formatValue(v1, depth));
+                    }
+                }
+                sb.append("]");
+                return sb.toString();
             }
             if (tname.equals("java.util.ArrayList") || tname.equals("java.util.Arrays$ArrayList")) {
                 Field edField = rt.fieldByName("elementData");
@@ -200,7 +247,7 @@ public class __FormacaoDebugDriver {
                         varsJson.append("]");
 
                         String stepJson = "{\"line\":" + line
-                            + ",\"method\":\"" + escapeJson(method) + "\""
+                            + ",\"method\":\"" + escapeJson(friendlyMethod(method)) + "\""
                             + ",\"vars\":" + varsJson
                             + ",\"stdout\":\"" + escapeJson(outBuf.toString()) + "\"}";
                         stepJsons.add(stepJson);
