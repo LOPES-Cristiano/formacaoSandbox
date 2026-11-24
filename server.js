@@ -14,6 +14,31 @@ function sendJson(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
+function sanitizeRelativePath(rawPath) {
+  const normalized = String(rawPath || "").replace(/\\/g, "/").replace(/^\/+/, "").trim();
+  if (!normalized || normalized.includes("..") || path.isAbsolute(normalized)) {
+    return null;
+  }
+  const parts = normalized.split("/").filter((p) => p && p !== ".");
+  if (parts.length === 0 || parts.some((p) => p === "..")) {
+    return null;
+  }
+  return parts.join("/");
+}
+
+function collectJavaFiles(dir) {
+  const results = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectJavaFiles(full));
+    } else if (entry.name.endsWith(".java")) {
+      results.push(full);
+    }
+  }
+  return results;
+}
+
 const server = http.createServer(async (req, res) => {
   if (req.method === "GET" && req.url === "/health") {
     return sendJson(res, 200, { ok: true });
@@ -32,32 +57,94 @@ const server = http.createServer(async (req, res) => {
 
   let tmpDir = "";
   try {
-    const { language, code, mode } = JSON.parse(body || "{}");
-    if (!language || !code) {
+    const { language, code, mode, files, entryFile } = JSON.parse(body || "{}");
+    if (!language || (!code && (!Array.isArray(files) || files.length === 0))) {
       return sendJson(res, 400, { error: "language e code são obrigatórios." });
     }
 
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sandbox-"));
+    const inputFiles =
+      Array.isArray(files) && files.length > 0
+        ? files
+        : [{ path: language === "java" ? "Main.java" : "index.js", content: code }];
 
     if (language === "javascript") {
-      const file = path.join(tmpDir, "index.js");
-      fs.writeFileSync(file, code, "utf-8");
-      const { stdout, stderr } = await execFileAsync("node", [file], { timeout: 5000 });
+      let resolvedEntry = "index.js";
+      const sanitizedEntry = entryFile ? sanitizeRelativePath(entryFile) : null;
+
+      for (const f of inputFiles) {
+        const rel = sanitizeRelativePath(f.path);
+        if (!rel) continue;
+        const target = path.join(tmpDir, rel);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, f.content, "utf-8");
+        if (sanitizedEntry && rel === sanitizedEntry) {
+          resolvedEntry = rel;
+        }
+      }
+
+      const entryPath = path.join(tmpDir, resolvedEntry);
+      if (!fs.existsSync(entryPath)) {
+        fs.writeFileSync(entryPath, code || "", "utf-8");
+      }
+
+      const { stdout, stderr } = await execFileAsync("node", [entryPath], {
+        cwd: tmpDir,
+        timeout: 5000,
+      });
       return sendJson(res, 200, { stdout, stderr, code: 0 });
     }
 
     if (language === "java") {
-      const match = code.match(/public\s+class\s+(\w+)/);
-      const className = match?.[1] ?? "Main";
-      const cleanCode = code.replace(/^(\s*)package\s+[\w.]+;/m, "$1// package");
-      const file = path.join(tmpDir, `${className}.java`);
-      fs.writeFileSync(file, cleanCode, "utf-8");
+      const outDir = path.join(tmpDir, "__out");
+      fs.mkdirSync(outDir, { recursive: true });
+
+      const sanitizedEntry = entryFile ? sanitizeRelativePath(entryFile) : null;
+      let mainClassName = "Main";
+      let mainFileFound = false;
+
+      for (const f of inputFiles) {
+        const rel = sanitizeRelativePath(f.path);
+        if (!rel || !rel.endsWith(".java")) continue;
+
+        const isRootFile = !rel.includes("/");
+        const isEntry = sanitizedEntry ? rel === sanitizedEntry : !mainFileFound;
+        const processedContent = isRootFile
+          ? f.content.replace(/^(\s*)package\s+[\w.]+;/m, "$1// package")
+          : f.content;
+
+        let targetRel = rel;
+        if (isEntry) {
+          mainFileFound = true;
+          const classMatch = processedContent.match(/public\s+class\s+(\w+)/);
+          const rawClass = classMatch?.[1] || path.basename(rel, ".java");
+          const pkgMatch = !isRootFile ? processedContent.match(/^\s*package\s+([\w.]+)\s*;/m) : null;
+          mainClassName = pkgMatch ? `${pkgMatch[1]}.${rawClass}` : rawClass;
+          if (isRootFile && classMatch?.[1]) {
+            targetRel = `${classMatch[1]}.java`;
+          }
+        }
+
+        const target = path.join(tmpDir, targetRel);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, processedContent, "utf-8");
+      }
+
+      const javaFiles = collectJavaFiles(tmpDir);
+      if (javaFiles.length === 0) {
+        const match = code.match(/public\s+class\s+(\w+)/);
+        mainClassName = match?.[1] || "Main";
+        const cleanCode = code.replace(/^(\s*)package\s+[\w.]+;/m, "$1// package");
+        const file = path.join(tmpDir, `${mainClassName}.java`);
+        fs.writeFileSync(file, cleanCode, "utf-8");
+        javaFiles.push(file);
+      }
 
       if (mode === "debug") {
-        await execFileAsync("javac", ["-g", file], { timeout: 8000 });
+        await execFileAsync("javac", ["-g", "-d", outDir, ...javaFiles], { timeout: 10000 });
         const { stdout, stderr } = await execFileAsync(
           "java",
-          ["-cp", "/app", "__FormacaoDebugDriver", className, tmpDir],
+          ["-cp", "/app", "__FormacaoDebugDriver", mainClassName, outDir],
           { timeout: 10000, maxBuffer: 2 * 1024 * 1024 }
         );
         const markerIdx = stdout.indexOf("__DEBUG_JSON__");
@@ -68,8 +155,8 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { steps: [], stdout, stderr, code: 1 });
       }
 
-      await execFileAsync("javac", [file], { timeout: 8000 });
-      const { stdout, stderr } = await execFileAsync("java", ["-cp", tmpDir, className], {
+      await execFileAsync("javac", ["-d", outDir, ...javaFiles], { timeout: 10000 });
+      const { stdout, stderr } = await execFileAsync("java", ["-cp", outDir, mainClassName], {
         timeout: 5000,
       });
       return sendJson(res, 200, { stdout, stderr, code: 0 });
